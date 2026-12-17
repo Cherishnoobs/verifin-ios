@@ -1,0 +1,71 @@
+name: iOS Build
+
+# 在 GitHub 托管的 macOS 上编译未签名 release，并产出可交给 Sideloadly / AltStore
+# 等工具重签安装的 IPA。正式分发仍需使用自己的 Apple Developer 签名。
+on:
+  push:
+    branches:
+      - main
+      - feat/ios-port
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.2'
+          cache: true
+
+      - name: Show toolchain versions
+        run: |
+          flutter --version
+          xcodebuild -version
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Build unsigned iOS release
+        # 检查更新入口查的是上游 Android Release，iOS 版默认隐藏。
+        run: flutter build ios --release --no-codesign --dart-define=UPDATE_CHECK=false
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/ios/iphoneos/Runner.app"
+          test -d "$APP"
+          rm -rf build/ios/ipa
+          mkdir -p build/ios/ipa/Payload
+          cp -R "$APP" build/ios/ipa/Payload/
+          cd build/ios/ipa
+          zip -qry VeriFin-iOS-unsigned.ipa Payload
+          shasum -a 256 VeriFin-iOS-unsigned.ipa > VeriFin-iOS-unsigned.ipa.sha256
+          cat VeriFin-iOS-unsigned.ipa.sha256
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: VeriFin-iOS-unsigned
+          path: |
+            build/ios/ipa/VeriFin-iOS-unsigned.ipa
+            build/ios/ipa/VeriFin-iOS-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
