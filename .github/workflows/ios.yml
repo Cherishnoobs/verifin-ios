@@ -1,0 +1,254 @@
+name: iOS Build
+
+# 在 GitHub 托管的 macOS 上编译未签名 release，并产出可交给 Sideloadly / AltStore
+# 等工具重签安装的 IPA。正式分发仍需使用自己的 Apple Developer 签名。
+on:
+  push:
+    branches:
+      - main
+      - feat/ios-port
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS runner label'
+        required: false
+        default: 'macos-15'
+        type: choice
+        options:
+          - macos-14
+          - macos-15
+          - macos-latest
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    name: Build unsigned IPA
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.2'
+          cache: true
+
+      - name: Show toolchain versions
+        run: |
+          flutter --version
+          xcodebuild -version
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Build unsigned iOS release
+        # 检查更新入口查的是上游 Android Release，iOS 版默认隐藏。
+        run: flutter build ios --release --no-codesign --dart-define=UPDATE_CHECK=false
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/ios/iphoneos/Runner.app"
+          test -d "$APP"
+          rm -rf build/ios/ipa
+          mkdir -p build/ios/ipa/Payload
+          cp -R "$APP" build/ios/ipa/Payload/
+          cd build/ios/ipa
+          zip -qry VeriFin-iOS-unsigned.ipa Payload
+          shasum -a 256 VeriFin-iOS-unsigned.ipa > VeriFin-iOS-unsigned.ipa.sha256
+          cat VeriFin-iOS-unsigned.ipa.sha256
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: VeriFin-iOS-unsigned
+          path: |
+            build/ios/ipa/VeriFin-iOS-unsigned.ipa
+            build/ios/ipa/VeriFin-iOS-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  simulator:
+    name: iPhone Simulator demo
+    # 免费验证路线：GitHub 托管的 macOS 已带 Xcode 与 iOS Simulator，
+    # 不需要 Apple Developer 账号、签名、数据线或真机。
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.2'
+          cache: true
+
+      - name: Show Xcode and available iPhones
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available | grep -E 'iOS|iPhone' | head -24
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Boot an available iPhone simulator
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          choices = []
+          for runtime, devices in data.items():
+              if ".iOS-" not in runtime:
+                  continue
+              for device in devices:
+                  if device.get("isAvailable") and device.get("name", "").startswith("iPhone"):
+                      choices.append((runtime, device["name"], device["udid"]))
+          if not choices:
+              raise SystemExit("No available iPhone simulator runtime found")
+          # 优先较新的 iOS runtime；同 runtime 内优先名称不带 SE 的标准机型。
+          runtime = max(c[0] for c in choices)
+          same = [c for c in choices if c[0] == runtime]
+          same.sort(key=lambda c: ("SE" in c[1], c[1]))
+          print(same[0][2])
+          ')
+          echo "Selected simulator: $UDID"
+          echo "SIMULATOR_UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl status_bar "$UDID" override \
+            --time "09:41" --dataNetwork wifi --wifiMode active --wifiBars 3 \
+            --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100 || true
+          xcrun simctl list devices | grep -E "Booted|$UDID" | head -6
+
+      - name: Prebuild simulator debug app
+        # 先完成耗时的 Xcode 编译，再开始录屏与集成测试，避免录制几分钟空白主屏。
+        run: flutter build ios --simulator --debug --dart-define=UPDATE_CHECK=false
+
+      - name: Run app, screenshots and real custom-URL auto bookkeeping
+        run: |
+          set -euo pipefail
+          UDID="$SIMULATOR_UDID"
+          mkdir -p artifacts/screenshots
+          # 录制模拟器真实屏幕；退出时由 cleanup 发送 SIGINT 让 mp4 正常收尾。
+          xcrun simctl io "$UDID" recordVideo --codec=h264 --force artifacts/simulator-demo.mp4 \
+            > artifacts/record-video.log 2>&1 &
+          REC_PID=$!
+          cleanup() {
+            kill -INT "$REC_PID" 2>/dev/null || true
+            wait "$REC_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          flutter test integration_test/ios_smoke_test.dart -d "$UDID" --no-pub \
+            --dart-define=UPDATE_CHECK=false > artifacts/flutter-sim-test.log 2>&1 &
+          TEST_PID=$!
+
+          CONTAINER=""
+          MARKER=""
+          for i in $(seq 1 720); do
+            if ! kill -0 "$TEST_PID" 2>/dev/null; then
+              echo "::error::flutter test exited before reaching the native URL handshake"
+              tail -120 artifacts/flutter-sim-test.log
+              set +e
+              wait "$TEST_PID"
+              TEST_EXIT=$?
+              set -e
+              [ "$TEST_EXIT" -eq 0 ] && TEST_EXIT=1
+              exit "$TEST_EXIT"
+            fi
+            if [ -z "$CONTAINER" ]; then
+              CONTAINER=$(xcrun simctl get_app_container "$UDID" top.talyra42.verifin data 2>/dev/null || true)
+            fi
+            if [ -n "$CONTAINER" ]; then
+              MARKER="$CONTAINER/Documents/screenshots/ready_for_url.marker"
+              if [ -f "$MARKER" ]; then break; fi
+            fi
+            if [ $((i % 20)) -eq 0 ]; then
+              echo "Waiting for simulator app handshake (${i}s)..."
+              tr '\r' '\n' < artifacts/flutter-sim-test.log | grep -vE '^\s*$' | tail -3 || true
+            fi
+            sleep 1
+          done
+          if [ -z "$MARKER" ] || [ ! -f "$MARKER" ]; then
+            echo "::error::Timed out waiting for simulator app screenshots/handshake"
+            tail -120 artifacts/flutter-sim-test.log
+            kill -TERM "$TEST_PID" 2>/dev/null || true
+            wait "$TEST_PID" 2>/dev/null || true
+            exit 1
+          fi
+
+          # 集成测试已写完六张界面截图，先把它们从 App 沙盒复制出来；随后 App 自己
+          # 通过 UIApplication 打开 verifin://capture 进行热启动自动入账（不经过
+          # simctl 的外部来源确认弹窗）。
+          echo "Simulator app ready; preserving screenshots before process exit..."
+          cp "$CONTAINER/Documents/screenshots/"*.png artifacts/screenshots/
+          ls -lh artifacts/screenshots
+
+          set +e
+          wait "$TEST_PID"
+          TEST_EXIT=$?
+          set -e
+          if [ "$TEST_EXIT" -ne 0 ]; then
+            echo "::error::Simulator integration test failed"
+            tail -160 artifacts/flutter-sim-test.log
+            cp "$CONTAINER/Documents/screenshots/"*.png artifacts/screenshots/ 2>/dev/null || true
+            exit "$TEST_EXIT"
+          fi
+          echo "Simulator integration test passed (warm URL auto entry persisted)."
+          cp "$CONTAINER/Documents/screenshots/"*.png artifacts/screenshots/ 2>/dev/null || true
+          rm -f artifacts/screenshots/ready_for_url.marker
+
+          # 冷启动：杀掉测试进程后用 simctl launch 重新启动 App。simctl openurl 在
+          # 模拟器上会弹 SpringBoard 的 “Open in Veri Fin?” 确认框，无法无人点击；
+          # 因此用同一原生收件箱的 DEBUG 环境注入钩子（SceneDelegate 启动时读取）。
+          xcrun simctl terminate "$UDID" top.talyra42.verifin || true
+          sleep 2
+          COLD_RAW='支付宝成功付款10.00元，商户：罗森便利店'
+          SIMCTL_CHILD_VERIFIN_CAPTURE_TEXT="$COLD_RAW" \
+          SIMCTL_CHILD_VERIFIN_CAPTURE_MODE=auto \
+            xcrun simctl launch --terminate-running-process "$UDID" top.talyra42.verifin
+          DB=$(find "$CONTAINER" -name verifin.db -print -quit)
+          echo "SQLite database: $DB"
+          COUNT=0
+          for i in $(seq 1 45); do
+            if [ -n "$DB" ] && [ -f "$DB" ]; then
+              COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM entries WHERE note='罗森便利店' AND CAST(amount AS INTEGER)=1000;" 2>/dev/null || echo 0)
+              if [ "$COUNT" = "1" ]; then break; fi
+            fi
+            sleep 1
+          done
+          echo "cold_auto_entry_count=$COUNT"
+          xcrun simctl io "$UDID" screenshot artifacts/screenshots/08-shortcuts-auto-cold.png
+          {
+            echo "### iPhone Simulator demo"
+            echo "- Simulator UDID: \`$UDID\`"
+            echo "- Warm-start custom URL auto entry (瑞幸咖啡 ¥23.50): opened via UIApplication, persisted and asserted by integration test"
+            echo "- Cold-start native inbox auto entry (罗森便利店 ¥10.00) rows in SQLite: **$COUNT**"
+            echo "- Artifacts: light/dark screenshots, warm/cold auto-capture screenshots, simulator recording"
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -lh artifacts artifacts/screenshots
+          test "$COUNT" = "1"
+
+      - name: Upload simulator screenshots and recording
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VeriFin-iOS-simulator-demo
+          path: |
+            artifacts/screenshots/*.png
+            artifacts/simulator-demo.mp4
+            artifacts/flutter-sim-test.log
+            artifacts/record-video.log
+          if-no-files-found: warn
+          retention-days: 30
